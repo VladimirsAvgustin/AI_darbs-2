@@ -1,10 +1,16 @@
-from flask import Blueprint, render_template, redirect, url_for, flash, request
+from flask import Blueprint, render_template, redirect, url_for, flash, request, jsonify
+from chatbot_integration.chatbot_service import ChatbotService
+
+# ✅ Initialize chatbot (uses katanemo/Arch-Router-1.5B)
+chatbot_service = ChatbotService()
+
 from models import Product, CartItem, Order, OrderItem
 from database import db
 from flask_login import current_user, login_required
 from forms import AddToCartForm, CheckoutForm
 
 shop_bp = Blueprint('shop', __name__, template_folder='../templates')
+
 
 def get_products_from_db():
     """
@@ -24,10 +30,12 @@ def get_products_from_db():
         print(f"Error fetching products from DB: {e}")
         return "I was unable to access the product catalog."
 
+
 @shop_bp.route('/shop')
 def product_list():
     products = Product.query.all()
     return render_template('shop/product_list.html', title='Shop', products=products)
+
 
 @shop_bp.route('/product/<int:product_id>', methods=['GET', 'POST'])
 def product_detail(product_id):
@@ -60,12 +68,14 @@ def product_detail(product_id):
     
     return render_template('shop/product_detail.html', title=product.name, product=product, form=form)
 
+
 @shop_bp.route('/cart')
 @login_required
 def cart():
     cart_items = current_user.cart_items.all()
     total_price = sum(item.product.price * item.quantity for item in cart_items)
     return render_template('cart.html', title='Your Cart', cart_items=cart_items, total_price=total_price)
+
 
 @shop_bp.route('/cart/remove/<int:item_id>')
 @login_required
@@ -79,6 +89,7 @@ def remove_from_cart(item_id):
     db.session.commit()
     flash('Item removed from cart.', 'success')
     return redirect(url_for('shop.cart'))
+
 
 @shop_bp.route('/checkout', methods=['GET', 'POST'])
 @login_required
@@ -118,8 +129,43 @@ def checkout():
     
     return render_template('checkout.html', title='Checkout', cart_items=cart_items, total_amount=total_amount, form=checkout_form)
 
+
 @shop_bp.route('/purchase_history')
 @login_required
 def purchase_history():
     orders = current_user.orders.order_by(Order.order_date.desc()).all()
     return render_template('purchase_history.html', title='Purchase History', orders=orders)
+
+
+# 💬 Chatbot route — now cleaner and aligned with text_generation setup
+@shop_bp.route('/chatbot', methods=['POST'])
+def chatbot_endpoint():
+    body = request.get_json(silent=True) or {}
+    messages = body.get('messages') or []
+
+    # Find the last user message in the list
+    last_user_index = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get('role') == 'user'), None)
+    if last_user_index is None:
+        return jsonify({"response": "No user message found in request."}), 400
+
+    user_message = messages[last_user_index].get('content', '').strip()
+    chat_history = messages[:last_user_index]
+
+    # 🧠 Add product list info as a context message so the model can reference shop data
+    products_context = get_products_from_db()
+    if products_context:
+        # Keep the catalog reasonably sized to avoid overly long prompts
+        max_chars = 3000
+        if isinstance(products_context, str) and len(products_context) > max_chars:
+            products_context = products_context[:max_chars] + "\n...(truncated)"
+
+        context_msg = {"role": "system", "content": products_context}
+        # Prepend context so it appears before prior conversation in the message list
+        chat_history = [context_msg] + chat_history
+
+    result = chatbot_service.get_chatbot_response(
+    user_message,
+    chat_history,
+    products_context=products_context
+)
+    return jsonify(result)
